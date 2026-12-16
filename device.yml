@@ -3,7 +3,7 @@
 # yaml-language-server: $schema=https://harp-tech.org/draft-02/schema/device.json
 device: StepperDriver
 whoAmI: 1130
-firmwareVersion: "0.9"
+firmwareVersion: "1.0"
 hardwareTargets: "1.1" # Also compatible with version 1.0
 registers:
   ##################################
@@ -128,12 +128,12 @@ registers:
 
   Motor0StepInterval: &nominalinterval
     address: 54
-    minValue: 100
-    maxValue: 20000
+    minValue: 10
+    maxValue: 16000
     defaultValue: 250
     type: U16
     access: Write
-    description: Configures the time between step motor pulses (us) when running at nominal speed for motor 0.
+    description: Configures the time between step motor pulses (us) when running at nominal speed for motor 0. This is the cruise speed of the trapezoidal profile. The range is 10 to 16000 us (firmware 0.9 allowed 100 to 20000); the upper limit is the 16-bit pulse timer at 0.25 us resolution.
   Motor1StepInterval:
     <<: *nominalinterval
     address: 55
@@ -149,12 +149,12 @@ registers:
 
   Motor0MaximumStepInterval: &maxinterval
     address: 58
-    minValue: 100
-    maxValue: 20000
+    minValue: 10
+    maxValue: 16000
     defaultValue: 2000
     type: U16
     access: Write
-    description: Configures the time between step motor pulses (us) used when starting or stopping a movement for motor 0.
+    description: Configures the time between step motor pulses (us) used when starting or stopping a movement for motor 0. This is the start/stop speed of the trapezoidal profile. The range is 10 to 16000 us (firmware 0.9 allowed 100 to 20000); the upper limit is the 16-bit pulse timer at 0.25 us resolution.
   Motor1MaximumStepInterval:
     <<: *maxinterval
     address: 59
@@ -175,19 +175,19 @@ registers:
     defaultValue: 10
     type: U16
     access: Write
-    description: Configures the acceleration for motor 0. The time between step pulses is decreased by this value when accelerating and increased when decelerating.
+    description: Deprecated since firmware 1.0, kept for compatibility. Writing this register sets Motor0Acceleration to the constant acceleration that reproduces the duration of the old ramp (which removed this many microseconds from the pulse interval on every pulse). Prefer Motor0Acceleration.
   Motor1StepAccelerationInterval:
     <<: *accperiod
     address: 63
-    description: Configures the acceleration for motor 1. The time between step pulses is decreased by this value when accelerating and increased when decelerating.
+    description: Deprecated since firmware 1.0, see Motor0StepAccelerationInterval. Prefer Motor1Acceleration.
   Motor2StepAccelerationInterval:
     <<: *accperiod
     address: 64
-    description: Configures the acceleration for motor 2. The time between step pulses is decreased by this value when accelerating and increased when decelerating.
+    description: Deprecated since firmware 1.0, see Motor0StepAccelerationInterval. Prefer Motor2Acceleration.
   Motor3StepAccelerationInterval:
     <<: *accperiod
     address: 65
-    description: Configures the acceleration for motor 3. The time between step pulses is decreased by this value when accelerating and increased when decelerating.
+    description: Deprecated since firmware 1.0, see Motor0StepAccelerationInterval. Prefer Motor3Acceleration.
 
   EncoderMode:
     address: 66
@@ -495,7 +495,7 @@ registers:
     type: S32
     length: 4
     access: Write
-    description: Starts the movement of all motors with the step interval defined by this array. The value's signal defines the direction.
+    description: Runs all motors continuously at the step interval (us) given by this array, without acceleration ramp; the sign gives the direction and 0 stops. Since firmware 1.0 speed changes and stops take effect within 1 ms, a direction change stops the motor before reversing, travel limits are honoured, and the write is refused if the pulse rates of all moving motors would exceed the CPU budget.
     payloadSpec:
       Motor0:
         offset: 0
@@ -514,19 +514,19 @@ registers:
     address: 106
     type: S32
     access: Write
-    description: Starts the movement of motor 0 with the step interval defined by this register, disregarding the acceleration protocol. The sign of the value specifies the direction.
+    description: Runs motor 0 continuously at the step interval (us) given by this register, without acceleration ramp. The sign gives the direction and 0 stops. See StepRelative for the firmware 1.0 behaviour.
   Motor1StepRelative:
     <<: *immediatesteps
     address: 107
-    description: Starts the movement of motor 1 with the step interval defined by this register, disregarding the acceleration protocol. The sign of the value specifies the direction.
+    description: Runs motor 1 continuously at the step interval (us) given by this register, without acceleration ramp. The sign gives the direction and 0 stops. See StepRelative for the firmware 1.0 behaviour.
   Motor2StepRelative:
     <<: *immediatesteps
     address: 108
-    description: Starts the movement of motor 2 with the step interval defined by this register, disregarding the acceleration protocol. The sign of the value specifies the direction.
+    description: Runs motor 2 continuously at the step interval (us) given by this register, without acceleration ramp. The sign gives the direction and 0 stops. See StepRelative for the firmware 1.0 behaviour.
   Motor3StepRelative:
     <<: *immediatesteps
     address: 109
-    description: Starts the movement of motor 3 with the step interval defined by this register, disregarding the acceleration protocol. The sign of the value specifies the direction.
+    description: Runs motor 3 continuously at the step interval (us) given by this register, without acceleration ramp. The sign gives the direction and 0 stops. See StepRelative for the firmware 1.0 behaviour.
 
   ##################################
   # Actions
@@ -635,16 +635,16 @@ registers:
     type: U8
     access: Write
     maskType: StepperMotors
-    description: Triggers the quick movement in the correspondent motor with the currently configured settings.
+    description: Triggers a quick movement on motors 1 and/or 2 using the Quick* settings. Since firmware 1.0 this runs the same trapezoidal engine as MoveRelative; the write is refused if the move would exceed the CPU budget (see Motor0Acceleration).
   Motor1QuickMovementPulseDistance: &quickmovement_pulsedistance
     address: 131
     type: Float
     access: Write
-    description: Sets the single step pulse distance for a quick movement, in micrometers, for the Motor 1.
+    description: Sets the distance travelled per pulse, in micrometers, for quick movements of motor 1 (e.g. 1.25 for 8 microsteps on a 2 mm lead).
   Motor2QuickMovementPulseDistance:
     <<: *quickmovement_pulsedistance
     address: 132
-    description: Sets the single step pulse distance for a quick movement, in micrometers, for the Motor 2.
+    description: Sets the distance travelled per pulse, in micrometers, for quick movements of motor 2.
   Motor1QuickMovementNominalSpeed: &quickmovement_nominalspeed
     address: 133
     type: Float
@@ -680,7 +680,194 @@ registers:
   Motor2QuickMovementDistance:
     <<: *quickmovement_distance
     address: 140
-    description: Sets the travel distance of a quick movement, in millimeters, for the Motor 1.
+    description: Sets the travel distance of a quick movement, in millimeters, for the Motor 2.
+
+  ##################################
+  # Trapezoidal motion (firmware 1.0)
+  ##################################
+  Motor0Acceleration: &acceleration
+    address: 141
+    minValue: 1
+    defaultValue: 17778
+    type: U32
+    access: Write
+    description: >-
+      Acceleration of motor 0 in steps per second squared, used by every move. The motor
+      accelerates from the speed given by Motor0MaximumStepInterval to the speed given by
+      Motor0StepInterval, cruises, and decelerates symmetrically (trapezoidal profile).
+      Moves are refused when the pulse rates of all moving motors together exceed the
+      device's CPU budget: each motor costs about 2.5 us per pulse and the total must stay
+      below 30% of the CPU (e.g. one motor at 10 us between pulses, or four at 34 us).
+  Motor1Acceleration:
+    <<: *acceleration
+    address: 142
+    description: Acceleration of motor 1 in steps per second squared, used by every move.
+  Motor2Acceleration:
+    <<: *acceleration
+    address: 143
+    description: Acceleration of motor 2 in steps per second squared, used by every move.
+  Motor3Acceleration:
+    <<: *acceleration
+    address: 144
+    description: Acceleration of motor 3 in steps per second squared, used by every move.
+
+  ##################################
+  # Homing (firmware 1.0)
+  ##################################
+  HomeMotors:
+    address: 145
+    type: U8
+    access: Write
+    maskType: StepperMotors
+    description: >-
+      Starts homing the motors in the bit mask against the endstop configured in HomingConfig.
+      Each motor runs its own sequence: if the sensor is already triggered it first moves away
+      until it releases (at most 4 x HomingBackoff pulses), then searches toward it at
+      HomingStepInterval (at most HomingSearchDistance pulses), backs off by HomingBackoff
+      pulses, and approaches again at HomingSlowStepInterval (at most 2 x HomingBackoff pulses).
+      The sensor is caught in an interrupt and the motor stops at the next pulse; that point
+      becomes position 0. A motor that is moving is stopped first. Motors already homing are
+      not restarted, so a later write can add motors while others are still homing. The write
+      is refused if a selected driver is disabled, its HomingSearchDistance is 0, or the motors
+      would exceed the CPU budget (see Motor0Acceleration). While homing, the motor's travel
+      limits are ignored (the limit registers are not changed), moves written to it are
+      refused, InputNOpMode stops do not apply to it, and it emits no MotorStopped events; the
+      outcome is reported by HomingState. StopMotors cancels homing, and DisableDigitalInputs
+      is refused for an endstop input in use. Acceleration and start
+      speed come from MotorNAcceleration and MotorNMaximumStepInterval.
+  HomingState:
+    address: 146
+    type: U8
+    access: Event
+    description: >-
+      Homing state of all motors, emitted whenever it changes. A motor is homed after a
+      successful homing; it is no longer homed when homing starts again, fails or is cancelled,
+      when its driver is disabled, or on a driver error or emergency stop.
+    payloadSpec:
+      Homed:
+        description: Specifies which motors are homed (position 0 is the endstop).
+        maskType: StepperMotors
+        mask: 0x0F
+      Homing:
+        description: Specifies which motors are homing now.
+        maskType: StepperMotors
+        mask: 0xF0
+  HomingConfig:
+    address: 147
+    type: U8
+    length: 4
+    access: Write
+    description: >-
+      Endstop configuration of each motor. Bits 0-1 select the digital input (0-3) wired to the
+      endstop; bit 4 (0x10) set means the endstop is at the positive end of travel (default:
+      negative end); bit 5 (0x20) set means the sensor pulls the line low when triggered
+      (default: the line goes high when triggered). Homing enables the input's interrupt, and
+      with it its DigitalInputState events. Default: motor n uses input n, negative end,
+      active high.
+    payloadSpec:
+      Motor0:
+        offset: 0
+        description: Endstop configuration of motor 0.
+      Motor1:
+        offset: 1
+        description: Endstop configuration of motor 1.
+      Motor2:
+        offset: 2
+        description: Endstop configuration of motor 2.
+      Motor3:
+        offset: 3
+        description: Endstop configuration of motor 3.
+  HomingStepInterval:
+    address: 148
+    type: U16
+    length: 4
+    access: Write
+    minValue: 10
+    maxValue: 16000
+    defaultValue: 100
+    description: Time between pulses, in microseconds, while searching for the endstop and backing off from it (default 100).
+    payloadSpec:
+      Motor0:
+        offset: 0
+        description: Search step interval of motor 0, in microseconds.
+      Motor1:
+        offset: 1
+        description: Search step interval of motor 1, in microseconds.
+      Motor2:
+        offset: 2
+        description: Search step interval of motor 2, in microseconds.
+      Motor3:
+        offset: 3
+        description: Search step interval of motor 3, in microseconds.
+  HomingSlowStepInterval:
+    address: 149
+    type: U16
+    length: 4
+    access: Write
+    minValue: 10
+    maxValue: 16000
+    defaultValue: 500
+    description: Time between pulses, in microseconds, for the final approach to the endstop (default 500). The motor always stops within one pulse of the sensor edge, but at speed the carriage leads the step count by up to tens of pulses, so a slow final approach is what makes position 0 repeatable.
+    payloadSpec:
+      Motor0:
+        offset: 0
+        description: Final approach step interval of motor 0, in microseconds.
+      Motor1:
+        offset: 1
+        description: Final approach step interval of motor 1, in microseconds.
+      Motor2:
+        offset: 2
+        description: Final approach step interval of motor 2, in microseconds.
+      Motor3:
+        offset: 3
+        description: Final approach step interval of motor 3, in microseconds.
+  HomingSearchDistance:
+    address: 150
+    type: U32
+    length: 4
+    access: Write
+    maxValue: 2147483647
+    description: >-
+      Maximum number of pulses travelled while searching for the endstop; set it a little above
+      the travel of the stage (e.g. 25600 = 32 mm at 1.25 um for a 30 mm stage). Homing fails if
+      the sensor is not found within it. This is the only protection against a disconnected or
+      dead endstop: an unplugged input reads as 'not triggered' for an active-high sensor, so
+      the motor searches the full distance and pushes against the hard stop for whatever part
+      of it lies beyond the travel. The default 0 refuses HomeMotors for that motor until it is set.
+    payloadSpec:
+      Motor0:
+        offset: 0
+        description: Search distance of motor 0, in pulses.
+      Motor1:
+        offset: 1
+        description: Search distance of motor 1, in pulses.
+      Motor2:
+        offset: 2
+        description: Search distance of motor 2, in pulses.
+      Motor3:
+        offset: 3
+        description: Search distance of motor 3, in pulses.
+  HomingBackoff:
+    address: 151
+    type: U16
+    length: 4
+    access: Write
+    minValue: 1
+    defaultValue: 800
+    description: Pulses to move away from the endstop between the search and the final approach (default 800). Must be larger than the sensor's hysteresis, or homing fails.
+    payloadSpec:
+      Motor0:
+        offset: 0
+        description: Backoff of motor 0, in pulses.
+      Motor1:
+        offset: 1
+        description: Backoff of motor 1, in pulses.
+      Motor2:
+        offset: 2
+        description: Backoff of motor 2, in pulses.
+      Motor3:
+        offset: 3
+        description: Backoff of motor 3, in pulses.
 
 ##################################
 # Bit masks
@@ -753,7 +940,10 @@ groupMasks:
       ReductionTo12Percent: 2
       NoReduction: 3
   InputOpModeConfig:
-    description: Specifies the inputs operation mode.
+    description: >-
+      Specifies the inputs operation mode. Rising and Falling refer to the DigitalInputState
+      bit of the input, which is 1 while the (pulled-up) input line is low: StopMotorOnFalling
+      stops the motor when the line goes high, StopMotorOnRising when it goes low.
     values:
       EventOnly: 0x0
       StopMotor0OnRising: 0x10

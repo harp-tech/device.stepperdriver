@@ -1,4 +1,5 @@
 #include "hwbp_core.h"
+#include <avr/pgmspace.h>
 #include "hwbp_core_regs.h"
 #include "hwbp_core_types.h"
 
@@ -6,12 +7,21 @@
 #include "app_funcs.h"
 #include "app_ios_and_regs.h"
 
+#ifndef F_CPU
 #define F_CPU 32000000
+#endif
 #include <util/delay.h>
 
 #include "i2c.h"
 #include "stepper_control.h"
-#include "quick_movement.h"
+#include "homing.h"
+
+#ifndef HW_VERSION_H
+#define HW_VERSION_H 1
+#endif
+#ifndef HW_VERSION_L
+#define HW_VERSION_L 0
+#endif
 
 /************************************************************************/
 /* Declare application registers                                        */
@@ -20,8 +30,8 @@ extern AppRegs app_regs;
 extern uint8_t app_regs_type[];
 extern uint16_t app_regs_n_elements[];
 extern uint8_t *app_regs_pointer[];
-extern void (*app_func_rd_pointer[])(void);
-extern bool (*app_func_wr_pointer[])(void*);
+extern void (* const app_func_rd_pointer[])(void) PROGMEM;
+extern bool (* const app_func_wr_pointer[])(void*) PROGMEM;
 
 /************************************************************************/
 /* Initialize app                                                       */
@@ -30,11 +40,13 @@ static const uint8_t default_device_name[] = "StepperDriver";
 
 void hwbp_app_initialize(void)
 {
-    /* Define versions */
-    uint8_t hwH = 1;
-    uint8_t hwL = 1;
-    uint8_t fwH = 0;
-    uint8_t fwL = 9;
+    /* Define versions. The hardware version describes the PCB revision the image is
+       built for (1.0 default, 1.1 for the boards with enable-line/USB-C protection);
+       the Makefile sets it with `make HW=1.1`, Microchip Studio users edit the defaults. */
+    uint8_t hwH = HW_VERSION_H;
+    uint8_t hwL = HW_VERSION_L;
+    uint8_t fwH = 1;
+    uint8_t fwL = 0;
     uint8_t ass = 0;
     
    	/* Start core */
@@ -239,29 +251,59 @@ void core_callback_device_to_speed(void) {}
 #define MOTOR_ENABLED_LED_PULSE_DURATION_MS 50
 #define ENABLE_DEVICE_DEBOUCE_PERIOD_MS 250
 
+/* Counts the core's 500 us slots, reset to 0 every second. Slot n runs
+ * core_callback_t_1ms (the motion planner) when n is even, so periodic events
+ * (Encoders, AccumulatedSteps) are sent on odd counts: the slots without the
+ * planner. Sending them with the planner costs ~57 us of a slot that is
+ * already the busiest (measured, tests/hw/10_planner_timing.py --events 3). */
 uint16_t acquisition_counter = 0;
 
 extern uint8_t enable_counter;
 extern void enable_motors (void);
 
-extern int32_t user_requested_steps[];
-extern bool send_motor_stopped_notification[];
+/* Relative pulses requested by the host, applied by the 1 ms callback. */
+int32_t user_requested_steps[MOTORS_QUANTITY];
+/* Absolute targets: resolved against the exact position once the motor is idle. */
+bool    absolute_pending[MOTORS_QUANTITY];
+int32_t absolute_target[MOTORS_QUANTITY];
 
 extern uint8_t encoders_enabled_mask;
 
-extern uint8_t m1_quick_count_down;
-extern uint8_t m2_quick_count_down;
+/* Periodic events due in this slot (acquisition_counter is advanced in before_exec). */
+static bool encoders_event_due(void)
+{
+	return encoders_enabled_mask &&
+		((app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_500HZ && ((acquisition_counter & 3) == 1)) ||
+		 (app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_250HZ && ((acquisition_counter & 7) == 1)) ||
+		 (app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_200HZ && ((acquisition_counter % 10) == 1)) ||
+		 (app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_100HZ && ((acquisition_counter % 20) == 1)));
+}
 
+static bool steps_event_due(void)
+{
+	return (app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE == GM_AS_RATE_10HZ  && ((acquisition_counter % 200) == 1)) ||
+	       (app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE == GM_AS_RATE_50HZ  && ((acquisition_counter % 40)  == 1)) ||
+	       (app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE == GM_AS_RATE_100HZ && ((acquisition_counter % 20)  == 1));
+}
+
+#ifdef MOTION_PROFILE_1MS
+static void prof_start_slot(void);
+#endif
 void core_callback_t_before_exec(void)
 {
+#ifdef MOTION_PROFILE_1MS
+	prof_start_slot();
+#endif
 	acquisition_counter++;
+
+	/* Staged profile updates (stepper_control.c): one step per slot without the
+	 * planner (odd count) and without a periodic event, ~20-40 us each. */
+	if ((acquisition_counter & 1) && !encoders_event_due() && !steps_event_due())
+		profile_stage_tick();
 	
 	if (encoders_enabled_mask)
 	{
-		if ((app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_500HZ && ((acquisition_counter & 3) == 0)) ||
-			(app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_250HZ && ((acquisition_counter & 7) == 0)) ||
-			(app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_200HZ && ((acquisition_counter % 10) == 0)) ||
-			(app_regs.REG_ENCODERS_UPDATE_RATE == GM_RATE_100HZ && ((acquisition_counter % 20) == 0)))
+		if (encoders_event_due())
 		{
 			if (encoders_enabled_mask & B_ENCODER2)
 			{
@@ -319,21 +361,22 @@ void core_callback_t_before_exec(void)
 		}
 	}
 	
-	/* Notify that motor is stopped */
-	uint8_t motors_mask = 0;	
-	for (uint8_t i = 0; i < MOTORS_QUANTITY; i++)
-	{
-		
-		if (send_motor_stopped_notification[i])
-		{
-			send_motor_stopped_notification[i] = false;
-			
-			motors_mask |= (1<<i);
-		}		
-	}	
+	/* Notify moves that finished or were stopped since the last millisecond */
+	/* Homing legs stop many times; HomingState reports the outcome instead. The
+	   last leg's stop can surface just after homing ends, so stay quiet one more ms. */
+	static uint8_t homing_was_active = 0;
+	uint8_t homing_now = homing_active_mask();
+	uint8_t motors_mask = motion_take_stopped_mask() & (uint8_t)~(homing_now | homing_was_active);
+	homing_was_active = homing_now;
 	if (motors_mask)
-	{		
+	{
 		send_motors_stopped_event(motors_mask);
+	}
+	
+	if (homing_take_changed())
+	{
+		app_regs.REG_HOMING_STATE = homing_state();
+		core_func_send_event(ADD_REG_HOMING_STATE, true);
 	}
 	
 	if (core_bool_is_visual_enabled())
@@ -355,121 +398,195 @@ void core_callback_t_before_exec(void)
 		if (read_DRIVE_ENABLE_M3 == false && TCF0_CTRLA == 0) clr_LED_M3;
 	}
 }
+#ifdef MOTION_PROFILE_1MS
+static void prof_slot_end(void);
+#endif
 void core_callback_t_after_exec(void)
 {
 	if (app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE != GM_AS_DISABLED)
 	{	
-		if ((app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE == GM_AS_RATE_10HZ  && ((acquisition_counter % 200) == 0)) ||
-			(app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE == GM_AS_RATE_50HZ  && ((acquisition_counter % 40)  == 0)) ||
-			(app_regs.REG_ACCUMULATED_STEPS_UPDATE_RATE == GM_AS_RATE_100HZ && ((acquisition_counter % 20)  == 0)))
+		if (steps_event_due())
 		{
 			core_func_send_event(ADD_REG_ACCUMULATED_STEPS, true);
 		}
 	}
+#ifdef MOTION_PROFILE_1MS
+	prof_slot_end();
+#endif
 }
 void core_callback_t_new_second(void)
 {
 	acquisition_counter = 0;
 }
+#ifdef MOTION_PROFILE_1MS
+/* Slot timing instrumentation, only in builds made with -DMOTION_PROFILE_1MS
+ * (release builds leave it out). The Harp core runs
+ * its callbacks in one timer interrupt every 500 us and halts the device
+ * (core_func_catastrophic_error_detected) if a slot overruns into the next one.
+ *
+ * The core's slots are not all 500 us: TCC1 runs at 32 MHz / 1024 (32 us per tick,
+ * period 31250 = 1 s) and each compare advances CCA by 15 or 16 ticks (480 or
+ * 512 us, table _500us_cca_values). The overflow (once a second) starts a slot of
+ * its own that runs the 1 ms callback too, with CCA = 14 (448 us after the
+ * overflow), right after a compare slot that started 1 tick before the overflow.
+ * The deadline of every slot is the next compare event, not 500 us after the
+ * callbacks start.
+ *
+ * This build takes over TCF1 (encoder 1's quadrature counter: encoder 1 does not
+ * work in this build) as a free-running 0.25 us clock, and captures the TCC1
+ * compare (event channel 6 -> TCF1 CCA) and overflow (channel 7 -> TCF1 CCB)
+ * events in it, so the slot start event is timed exactly. Read back through
+ * Reserved8..15 (registers 121..128; reads clear the max/min):
+ *   121 longest core_callback_t_1ms, 0.25 us ticks
+ *   122 longest slot, before_exec entry to after_exec exit, 0.25 us ticks
+ *   123 ticks per 500 us (2000), to convert the others
+ *   124 longest entry latency, slot start event to before_exec entry
+ *   125 smallest margin, after_exec exit to the slot's deadline, compare slots
+ *   126 the same, overflow (1 s) slots; 0xFFFF if none had a deadline. This one
+ *       reads up to one TCC1 tick (32 us) low: a slot counted late here did
+ *       not halt the device, so the overflow event comes about a tick before
+ *       the count the deadline is measured from
+ *   127 slots that ended past their deadline (only an overflow slot can report it)
+ *   128 overflow slots measured */
+volatile uint16_t prof_t1ms_max;
+volatile uint16_t prof_slot_max;
+volatile uint16_t prof_slot_ticks = 2000;
+volatile uint16_t prof_lat_max;
+volatile uint16_t prof_margin_min = 0xFFFF;
+volatile uint16_t prof_margin_ovf_min = 0xFFFF;
+volatile int16_t  prof_late;
+volatile int16_t  prof_ovf_slots;
+static uint16_t prof_t1ms_start, prof_slot_start, prof_deadline, prof_cca_prev;
+static uint8_t  prof_has_deadline, prof_is_ovf, prof_ready;
+
+#define PROF_TC1_TICKS   128u                                  /* TCF1 ticks per TCC1 tick */
+#define PROF_TCC1_PER    31249u
+#define PROF_CTRLD       (TC_EVACT_CAPT_gc | TC_EVSEL_CH6_gc)  /* CCA <- CH6, CCB <- CH7 */
+
+/* (Re)claim TCF1 from the encoder setup. Interrupts must be off. */
+static void prof_claim(void)
+{
+	if (TCF1.CTRLD == PROF_CTRLD && TCF1.CTRLA == TC_CLKSEL_DIV8_gc) return;
+	TCF1.CTRLA = TC_CLKSEL_OFF_gc;
+	TCF1.CTRLFSET = TC_CMD_RESET_gc;
+	EVSYS.CH6MUX = EVSYS_CHMUX_TCC1_CCA_gc;
+	EVSYS.CH7MUX = EVSYS_CHMUX_TCC1_OVF_gc;
+	EVSYS.CH6CTRL = 0;
+	EVSYS.CH7CTRL = 0;
+	TCF1.PER = 0xFFFF;
+	TCF1.CTRLB = TC1_CCAEN_bm | TC1_CCBEN_bm;   /* normal mode, both channels capture */
+	TCF1.CTRLD = PROF_CTRLD;
+	TCF1.CTRLA = TC_CLKSEL_DIV8_gc;
+	prof_ready = 0;
+}
+
+static uint16_t prof_now(void)
+{
+	uint8_t sreg = SREG;   /* 16-bit timer reads go through the shared TEMP byte */
+	cli();
+	prof_claim();
+	uint16_t v = TCF1.CNT;
+	SREG = sreg;
+	return v;
+}
+
+static void prof_start_slot(void)
+{
+	uint8_t sreg = SREG;
+	cli();
+	prof_claim();
+	uint16_t now = TCF1.CNT;
+	uint16_t cca = TCC1.CCA;   /* already advanced by the core: this slot's deadline */
+	uint16_t eva = 0, evb = 0;
+	uint8_t  ha = 0, hb = 0;
+	while (TCF1.INTFLAGS & TC1_CCAIF_bm) { eva = TCF1.CCA; ha = 1; }   /* drain the capture FIFOs */
+	while (TCF1.INTFLAGS & TC1_CCBIF_bm) { evb = TCF1.CCB; hb = 1; }
+	SREG = sreg;
+
+	prof_slot_start = now;
+	prof_has_deadline = 0;
+	prof_is_ovf = (uint8_t)(prof_ready && cca < prof_cca_prev);   /* CCA restarted: overflow slot */
+	uint16_t ev = 0, d_ticks = 0;
+	if (prof_is_ovf) {
+		if (hb) { ev = evb; d_ticks = cca; prof_has_deadline = 1; }   /* overflow at TCC1 count 0 */
+	} else if (prof_ready && ha && cca <= PROF_TCC1_PER) {
+		ev = eva; d_ticks = (uint16_t)(cca - prof_cca_prev); prof_has_deadline = 1;
+	}
+	if (prof_has_deadline) {
+		uint16_t lat = (uint16_t)(now - ev);
+		uint16_t d = (uint16_t)(d_ticks * PROF_TC1_TICKS);
+		if (lat > prof_lat_max) prof_lat_max = lat;
+		if (lat >= d) prof_has_deadline = 0;   /* started after the compare: the core will not see it */
+		prof_deadline = (uint16_t)(ev + d);
+	}
+	prof_cca_prev = cca;
+	prof_ready = 1;
+}
+
+static void prof_start_1ms(void)  { prof_t1ms_start = prof_now(); }
+
+static void prof_end_1ms(void)
+{
+	uint16_t dt = (uint16_t)(prof_now() - prof_t1ms_start);
+	if (dt > prof_t1ms_max) prof_t1ms_max = dt;
+}
+
+static void prof_slot_end(void)
+{
+	uint16_t now = prof_now();
+	uint16_t dt = (uint16_t)(now - prof_slot_start);
+	if (dt > prof_slot_max) prof_slot_max = dt;
+	if (prof_is_ovf) prof_ovf_slots++;
+	if (!prof_has_deadline) return;
+	int16_t margin = (int16_t)(prof_deadline - now);
+	if (margin < 0) { prof_late++; return; }
+	if (prof_is_ovf) { if ((uint16_t)margin < prof_margin_ovf_min) prof_margin_ovf_min = (uint16_t)margin; }
+	else             { if ((uint16_t)margin < prof_margin_min)     prof_margin_min     = (uint16_t)margin; }
+}
+#endif
+
 void core_callback_t_500us(void) {}
 void core_callback_t_1ms(void)
 {
-// 	if ((app_regs.REG_CONTROL & B_ENABLE_MOTOR) == false)
-// 	{
-// 		/* Disable medium and high level interrupts */
-// 		/* Medium are enough but we can win some precious cpu time here */
-// 		PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm;
-// 		
-// 		/* Stop motor */
-// 		stop_rotation();
-// 		
-// 		/* Re-enable all interrupt levels */
-// 		PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm | PMIC_MEDLVLEN_bm | PMIC_HILVLEN_bm;
-// 	}
-	
-	if (user_requested_steps[0] != 0)
+#ifdef MOTION_PROFILE_1MS
+	prof_start_1ms();
+#endif
+	for (uint8_t i = 0; i < MOTORS_QUANTITY; i++)
 	{
-		/* Disable medium and high level interrupts */
-		/* Medium are enough but we can win some precious cpu time here */
-		PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm;
-		
-		/* Update steps with the user request */
-		user_requested_steps[0] = user_sent_request(user_requested_steps[0], 0);
-		
-		/* Re-enable all interrupt levels */
-		PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm | PMIC_MEDLVLEN_bm | PMIC_HILVLEN_bm;
-	}
-	
-	if (m1_quick_count_down == 0)
-	{
-		if (user_requested_steps[1] != 0)
+		/* Homing owns the motor: drop anything queued before it started */
+		if (homing_is_active(i))
 		{
-			PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm;
-		
-			user_requested_steps[1] = user_sent_request(user_requested_steps[1], 1);
-		
-			PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm | PMIC_MEDLVLEN_bm | PMIC_HILVLEN_bm;
+			user_requested_steps[i] = 0;
+			absolute_pending[i] = false;
+			continue;
 		}
-	}
-	else
-	{		
-		if (m1_quick_count_down == 1)
+		
+		/* Absolute moves wait for an exact, settled position */
+		if (absolute_pending[i])
 		{
-			// Means that motor is moving
-		}
-		else
-		{	
-			m1_quick_count_down--;
-			
-			if (m1_quick_count_down == 2)
+			if (motion_is_running(i))
 			{
-				m1_quick_count_down--;
-				
-				//m1_start_quick_movement(); // old way
-				m1_initiate_quick_movement(); // new way
+				stop_rotation(i);
 			}
-		}		
-	}
-	
-	if (m2_quick_count_down == 0)
-	{
-		if (user_requested_steps[2] != 0)
-		{
-			PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm;
-			
-			user_requested_steps[2] = user_sent_request(user_requested_steps[2], 2);
-			
-			PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm | PMIC_MEDLVLEN_bm | PMIC_HILVLEN_bm;
-		}
-	}
-	else
-	{
-		if (m2_quick_count_down == 1)
-		{
-			// Means that motor is moving
-		}
-		else
-		{
-			m2_quick_count_down--;
-			
-			if (m2_quick_count_down == 2)
+			else if (motion_is_idle(i))
 			{
-				m2_quick_count_down--;
-				
-				//m2_start_quick_movement(); // old way
-				m2_initiate_quick_movement(); // new way
+				user_requested_steps[i] += absolute_target[i] - app_regs.REG_ACCUMULATED_STEPS[i];
+				absolute_pending[i] = false;
 			}
 		}
+
+		if (user_requested_steps[i] != 0)
+		{
+			user_requested_steps[i] = user_sent_request(user_requested_steps[i], i);
+		}
 	}
-	
-	if (user_requested_steps[3] != 0)
-	{
-		PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm;
-		
-		user_requested_steps[3] = user_sent_request(user_requested_steps[3], 3);
-		
-		PMIC_CTRL = PMIC_RREN_bm | PMIC_LOLVLEN_bm | PMIC_MEDLVLEN_bm | PMIC_HILVLEN_bm;
-	}
+
+	/* Homing state machines start their next legs, then the planner runs */
+	homing_tick_1ms();
+	motion_tick_1ms();
+#ifdef MOTION_PROFILE_1MS
+	prof_end_1ms();
+#endif
 }
 
 /************************************************************************/
@@ -504,7 +621,7 @@ bool core_read_app_register(uint8_t add, uint8_t type)
 		return false;
 	
 	/* Receive data */
-	(*app_func_rd_pointer[add-APP_REGS_ADD_MIN])();	
+	((void (*)(void))pgm_read_word(&app_func_rd_pointer[add-APP_REGS_ADD_MIN]))();
 
 	/* Return success */
 	return true;
@@ -528,5 +645,5 @@ bool core_write_app_register(uint8_t add, uint8_t type, uint8_t * content, uint1
 		return false;
 
 	/* Process data and return false if write is not allowed or contains errors */
-	return (*app_func_wr_pointer[add-APP_REGS_ADD_MIN])(content);
+	return ((bool (*)(void*))pgm_read_word(&app_func_wr_pointer[add-APP_REGS_ADD_MIN]))(content);
 }
