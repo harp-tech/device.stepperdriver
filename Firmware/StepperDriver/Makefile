@@ -1,17 +1,19 @@
-# Harp StepperDriver firmware - command-line build (macOS/Linux, avr-gcc).
+# Harp StepperDriver firmware - command-line build (Windows with Git Bash, macOS, Linux; avr-gcc).
 # The Microchip Studio project (StepperDriver.cproj) is still valid; this Makefile
 # mirrors its Debug configuration flags so both produce equivalent binaries.
 #
 #   make [HW=1.1]     build  -> build/StepperDriver.hex and the Harp-named release copy
 #                     (build/StepperDriver-fw<x.y>-harp<core>-hw<x.y>-ass<n>.hex), print sizes
 #   make test         run the host-side unit tests in ../tests (needs clang or gcc)
-#   make flash PORT=/dev/tty.usbserial-XXXX   flash with Harp Toolkit over USB
+#   make flash PORT=COM5                    flash with Harp Toolkit over USB (macOS: /dev/tty.usbserial-XXXX)
 #   make clean        delete the build outputs (explicit list, no wildcards)
 #
-# Toolchain: Homebrew `avr-gcc@15` is keg-only; override AVR_BIN if yours lives elsewhere.
+# Toolchain: avr-gcc and binutils from PATH, e.g. the Microchip AVR 8-bit toolchain that
+# Microchip Studio installs (3.6.2, GCC 5.4). Homebrew `avr-gcc@15` on macOS is keg-only,
+# so its directory is used when it exists; set AVR_BIN to use another avr-gcc.
 
-AVR_BIN  ?= /opt/homebrew/opt/avr-gcc@15/bin
-CC        = $(AVR_BIN)/avr-gcc
+AVR_BIN  ?= $(wildcard /opt/homebrew/opt/avr-gcc@15/bin)
+CC        = $(if $(AVR_BIN),$(AVR_BIN)/)avr-gcc
 OBJCOPY  ?= avr-objcopy
 OBJDUMP  ?= avr-objdump
 SIZE     ?= avr-size
@@ -93,7 +95,7 @@ test:
 HARP_TOOLKIT ?= $(shell command -v harp.toolkit 2>/dev/null || echo $(HOME)/.dotnet/tools/harp.toolkit)
 
 flash: $(RELEASE_HEX)
-	@test -n "$(PORT)" || { echo "usage: make flash PORT=/dev/tty.usbserial-XXXX"; exit 1; }
+	@test -n "$(PORT)" || { echo "usage: make flash PORT=COM5 (macOS: PORT=/dev/tty.usbserial-XXXX)"; exit 1; }
 	@test -x "$(HARP_TOOLKIT)" || { echo "harp.toolkit not found; run: dotnet tool install -g Harp.Toolkit"; exit 1; }
 	DOTNET_ROLL_FORWARD=Major "$(HARP_TOOLKIT)" update $(RELEASE_HEX) --port $(PORT)
 

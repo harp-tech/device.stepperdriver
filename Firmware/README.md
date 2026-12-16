@@ -1,20 +1,49 @@
 # Harp StepperDriver firmware
 
 Firmware for the Harp Stepper Driver (ATxmega128A1U, four TMC2210 step/dir drivers).
-The Microchip Studio project is `StepperDriver/StepperDriver.cproj`; this README covers
-the command-line workflow on macOS/Linux, which needs no Microchip tools.
+The Microchip Studio project is `StepperDriver/StepperDriver.cproj`. This README covers
+the command-line workflow with `make`, which builds the Harp-named release files for both
+board revisions. It works on Windows (Git Bash), macOS and Linux.
 
-## One-time setup (macOS)
+## One-time setup (Windows)
+
+1. Install [Git for Windows](https://gitforwindows.org/). Run every command below in **Git Bash**.
+2. Install the AVR compiler. Either:
+   - install [Microchip Studio](https://www.microchip.com/en-us/tools-resources/develop/microchip-studio),
+     which ships the Microchip AVR 8-bit toolchain 3.6.2 (GCC 5.4) and a `make`, or
+   - download the [Microchip AVR 8-bit toolchain](https://www.microchip.com/en-us/tools-resources/develop/microchip-studio/gcc-compilers)
+     for Windows on its own and install GNU Make (`winget install ezwinports.make`).
+3. Put the toolchain's `bin` folder on `PATH`, plus Microchip Studio's `shellutils` folder if
+   that is where `make` comes from. With a default Microchip Studio install, add to `~/.bashrc`:
+
+   ```sh
+   export PATH="/c/Program Files (x86)/Atmel/Studio/7.0/toolchain/avr8/avr8-gnu-toolchain/bin:/c/Program Files (x86)/Atmel/Studio/7.0/shellutils:$PATH"
+   ```
+
+   `avr-gcc --version` and `make --version` should then both work in a new Git Bash window.
+4. Install the [.NET SDK](https://dotnet.microsoft.com/download), then the flashing tool:
+
+   ```sh
+   dotnet tool install -g Harp.Toolkit            # flashes .hex files over the USB serial port
+   dotnet tool install -g dotnet-t4               # only needed to regenerate the Bonsai interface
+   ```
+
+5. For the Python hardware tests, install [uv](https://docs.astral.sh/uv/): `winget install astral-sh.uv`.
+
+The Makefile uses `avr-gcc` from `PATH`. To pick another compiler: `make AVR_BIN=/path/to/bin`.
+
+### macOS and Linux
 
 ```sh
-brew install avr-gcc@15 avr-binutils uv       # compiler + objcopy/size (avr-gcc@15 is keg-only); uv runs the Python tests
-dotnet tool install -g Harp.Toolkit            # flashes .hex files over the USB serial port
+brew install avr-gcc@15 avr-binutils uv       # macOS; avr-gcc@15 is keg-only, and the Makefile finds it anyway
+dotnet tool install -g Harp.Toolkit
 dotnet tool install -g dotnet-t4               # only needed to regenerate the Bonsai interface
 export PATH="$HOME/.dotnet/tools:$PATH"        # add to ~/.zshrc so harp.toolkit is found
 ```
 
-The Makefile looks for the compiler at `/opt/homebrew/opt/avr-gcc@15/bin`. If yours is
-somewhere else: `make AVR_BIN=/path/to/bin`.
+On macOS the Makefile uses Homebrew's `/opt/homebrew/opt/avr-gcc@15/bin` when it exists,
+and otherwise `avr-gcc` from `PATH`. On Linux, install avr-gcc and avr-binutils from your
+distribution or another build and put them on `PATH`.
 
 ## Build
 
@@ -34,13 +63,18 @@ left for the stack.
 ## Flash (Harp Toolkit over USB; no programmer needed)
 
 1. Connect the board over USB and power it.
-2. Find the serial port: `ls /dev/tty.usbserial-*` (Windows: a COM port).
-3. `make flash PORT=/dev/tty.usbserial-XXXX`
-   (this runs `harp.toolkit update build/StepperDriver-fw<...>.hex --port <port>` with
+2. Find its serial port: on Windows a COM port, listed in Device Manager under
+   "Ports (COM & LPT)"; on macOS `ls /dev/tty.usbserial-*`. `harp.toolkit list` prints the
+   serial ports it can see.
+3. `make flash PORT=COM5` (macOS: `make flash PORT=/dev/tty.usbserial-XXXX`).
+   This runs `harp.toolkit update build/StepperDriver-fw<...>.hex --port <port>` with
    `DOTNET_ROLL_FORWARD=Major`, because the toolkit targets .NET 8 and newer SDKs only
-   ship their own runtime). `harp.toolkit list` prints the serial ports it can see.
+   ship their own runtime.
 4. Power-cycle the board. Reading its WhoAmI should return 1130 and the firmware
    version printed in `app.c`.
+
+If Harp Toolkit stops at 30 % with "did not respond with a bootloader message", flash with
+`tests/hw/flash.py` instead (see `tests/hw/README.md`).
 
 If a board has never had the Harp bootloader, the 2x3 header `PDI1` on the PCB accepts an
 Atmel-ICE / AVRISP mkII in PDI mode:
@@ -128,23 +162,33 @@ safe instead: unplugged it reads "triggered", and homing gives up after moving
 
 ## Tests
 
+Run these from the `Firmware` folder.
+
 ```sh
-make test       # host-side unit tests of the motion engine, built with clang/gcc
-tests/cycles/run.sh   # planner CPU cycles per tick, in simavr (needs avr-gcc and simavr)
+make -C tests test     # host-side unit tests of the motion engine, admission and homing
+tests/cycles/run.sh    # planner CPU cycles per tick, in simavr (needs avr-gcc and simavr)
 ```
 
+The host tests build with gcc or clang and AddressSanitizer, which MinGW gcc does not
+support, so on Windows run `make -C tests test` in
+[WSL](https://learn.microsoft.com/windows/wsl/install) (Ubuntu: `sudo apt install gcc make`).
+`tests/cycles/run.sh` also needs simavr, which on Windows runs in WSL as well:
+`SIMAVR="wsl.exe -e simavr" tests/cycles/run.sh`.
+
 `StepperDriver/motion_tables.h` (lookup tables of the planner's fast period and square
-root) is generated: `python3 StepperDriver/gen_motion_tables.py > StepperDriver/motion_tables.h`;
-`make test` checks every entry.
+root) is generated: `uv run StepperDriver/gen_motion_tables.py > StepperDriver/motion_tables.h`;
+`make -C tests test` checks every entry.
 
 Hardware test scripts live in `tests/hw/` and run with uv, which installs the `harp`
 package (https://github.com/harp-tech/python) on first use:
 
 ```sh
-cd tests/hw && uv run 01_identify.py
+cd tests/hw && uv run 01_identify.py --port COM5
 ```
 
 ## Regenerating the Bonsai interface after a `device.yml` change
+
+From the `Firmware` folder:
 
 ```sh
 dotnet build ../Generators/Generators.csproj
